@@ -73,7 +73,25 @@ class EmployeeLookupTool(Tool):
         """
         try:
             # TODO: implement
-            return "TODO: implement employee lookup"
+            self.conn = sqlite3.connect(self.db_path)
+            if employee_id:
+                query = "SELECT * FROM employees WHERE id = ?"
+                params = (employee_id,)
+            elif employee_name:
+                query = "SELECT * FROM employees WHERE name LIKE ?"
+                params = (f"%{employee_name}%",)
+            else:
+                return "Error: Must provide employee_name or employee_id"
+            cursor = self.conn.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            if not rows:
+                return "Employee not found"
+            # Convert to list of dicts
+            columns = [desc[0] for desc in cursor.description]
+            results = [dict(zip(columns, row)) for row in rows]
+            return json.dumps(results, indent=2)
+        
         except Exception as e:
             logger.error(f"Employee lookup error: {e}")
             return f"Error: {str(e)}"
@@ -90,10 +108,15 @@ class PolicySearchTool(Tool):
             "policy_search",
             "Search policy documents by keyword or topic"
         )
-        # TODO: Load policy documents from data/ folder
-        # Simple approach: load from JSON or CSV
-        # Advanced: embed and store in Firestore (optional)
         self.documents = []
+        data_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "documents.json")
+        try:
+            with open(data_path, "r") as f:
+                self.documents = json.load(f)
+            logger.info(f"Loaded {len(self.documents)} policy documents")
+        except Exception as e:
+            logger.error(f"Failed to load policy documents: {e}")
+        
 
     def execute(self, query: str, limit: int = 5) -> str:
         """Search policies by keyword.
@@ -112,8 +135,19 @@ class PolicySearchTool(Tool):
             Formatted string with matching documents
         """
         try:
-            # TODO: implement
-            return "TODO: implement policy search"
+            query_lower = query.lower()
+            matches = []
+            for doc in self.documents:
+                searchable = (doc.get("title", "") + " " + doc.get("content", "")).lower()
+                if query_lower in searchable:
+                    matches.append(doc)
+            if not matches:
+                return "No matching policy documents found."
+            results = []
+            for doc in matches[:limit]:
+                snippet = doc.get("content", "")[:500].strip()
+                results.append(f"**{doc.get('title', 'Untitled')}**\n{snippet}")
+            return "\n\n---\n\n".join(results)
         except Exception as e:
             logger.error(f"Policy search error: {e}")
             return f"Error: {str(e)}"
@@ -152,8 +186,32 @@ class ExpenseQueryTool(Tool):
             String with query result
         """
         try:
-            # TODO: implement
-            return f"TODO: implement {query_type} query"
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                if query_type == "approval_limit":
+                    role = kwargs.get("role")
+                    if not role:
+                        return "Provide role parameter for approval_limit query"
+                    cursor.execute(
+                        "SELECT approval_limit FROM expense_policies WHERE role = ?", (role,)
+                    )
+                    row = cursor.fetchone()
+                    if not row:
+                        return f"No approval limit found for role: {role}"
+                    return f"Approval limit for {role}: ${row[0]}"
+                elif query_type == "per_diem":
+                    location = kwargs.get("location")
+                    if not location:
+                        return "Provide location parameter for per_diem query"
+                    cursor.execute(
+                        "SELECT daily_limit FROM per_diem WHERE location = ?", (location,)
+                    )
+                    row = cursor.fetchone()
+                    if not row:
+                        return f"No per diem rate found for location: {location}"
+                    return f"Per diem for {location}: ${row[0]}/day"
+                else:
+                    return f"Unknown query_type: {query_type}. Use 'approval_limit' or 'per_diem'"
         except Exception as e:
             logger.error(f"Expense query error: {e}")
             return f"Error: {str(e)}"
@@ -190,19 +248,19 @@ class Agent:
             )
 
         # TODO: Initialize Google GenAI client
-        # self.client = genai.Client(api_key=self.api_key)
+        self.client = genai.Client(api_key=self.api_key)
 
         # TODO: Initialize tools dictionary
-        # self.tools = {
-        #     "employee_lookup": EmployeeLookupTool(db_path),
-        #     "policy_search": PolicySearchTool(),
-        #     "expense_query": ExpenseQueryTool(db_path),
-        # }
+        self.tools = {
+            "employee_lookup": EmployeeLookupTool(db_path),
+            "policy_search": PolicySearchTool(),
+            "expense_query": ExpenseQueryTool(db_path),
+        }
 
         # TODO: Initialize metrics
-        # self.token_count = 0
-        # self.total_cost = 0.0
-        # self.queries_run = 0
+        self.token_count = 0
+        self.total_cost = 0.0
+        self.queries_run = 0
 
     def query(self, user_query: str, user_role: str = "engineer") -> Dict[str, Any]:
         """Answer a question using LLM + tools.
@@ -246,13 +304,75 @@ class Agent:
         """
         logger.info(f"Processing query: {user_query}")
 
-        # TODO: implement agent query logic
+        # Step 1: Build system prompt
+        system_prompt = self._build_system_prompt(user_role)
+
+        # Step 2: First LLM call — ask which tool to use (if any)
+        first_response = self.client.models.generate_content(
+            model="gemini-2.5-pro",
+            contents=user_query,
+            config={"system_instruction": system_prompt},
+        )
+        llm_text = first_response.text
+        logger.info(f"First LLM response: {llm_text}")
+
+        # Step 3: Parse tool call — LLM responds with JSON when a tool is needed
+        tool_name = None
+        tool_params = {}
+        tool_result = ""
+        try:
+            cleaned = llm_text.strip()
+            if cleaned.startswith("```"):
+                cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+            parsed = json.loads(cleaned)
+            tool_name = parsed.get("tool")
+            tool_params = parsed.get("params", {})
+        except (json.JSONDecodeError, AttributeError):
+            pass  # LLM answered directly without a tool call
+
+        # Step 4: Execute the tool if one was identified
+        if tool_name and tool_name in self.tools:
+            logger.info(f"Calling tool '{tool_name}' with params: {tool_params}")
+            tool_result = self.tools[tool_name].execute(**tool_params)
+            logger.info(f"Tool result: {tool_result}")
+
+        # Step 5: Synthesize final answer
+        if tool_name and tool_result:
+            followup_prompt = (
+                f"User question: {user_query}\n"
+                f"Tool used: {tool_name}\n"
+                f"Tool result: {tool_result}\n"
+                "Please give a concise, helpful answer based on the tool result."
+            )
+            final_response = self.client.models.generate_content(
+                model="gemini-2.5-pro",
+                contents=followup_prompt,
+            )
+            answer = final_response.text
+            input_tokens = (
+                (first_response.usage_metadata.prompt_token_count or 0)
+                + (final_response.usage_metadata.prompt_token_count or 0)
+            )
+            output_tokens = (
+                (first_response.usage_metadata.candidates_token_count or 0)
+                + (final_response.usage_metadata.candidates_token_count or 0)
+            )
+        else:
+            answer = llm_text
+            input_tokens = first_response.usage_metadata.prompt_token_count or 0
+            output_tokens = first_response.usage_metadata.candidates_token_count or 0
+
+        # Step 6: Track tokens and cost
+        cost = self._estimate_query_cost(input_tokens, output_tokens)
+        self.token_count += input_tokens + output_tokens
+        self.total_cost += cost
+        self.queries_run += 1
 
         return {
-            "answer": "TODO: implement agent query logic",
-            "tokens_used": 0,
-            "cost": 0.0,
-            "role": user_role
+            "answer": answer,
+            "tokens_used": input_tokens + output_tokens,
+            "cost": cost,
+            "role": user_role,
         }
 
     def _build_system_prompt(self, user_role: str) -> str:
@@ -267,8 +387,21 @@ class Agent:
         Returns:
             System prompt string
         """
-        # TODO: implement
-        return "TODO: implement system prompt"
+        tool_list = "\n".join(
+            f"  - {name}: {tool.description}"
+            for name, tool in self.tools.items()
+        )
+        return (
+            "You are a helpful TechCorp internal assistant. "
+            f"The current user's role is: {user_role}.\n\n"
+            "When you need to look up information, respond ONLY with a JSON object "
+            "(no extra text, no markdown) in this exact format:\n"
+            '  {"tool": "<tool_name>", "params": {<param_key>: <param_value>}}\n\n'
+            "Available tools:\n"
+            f"{tool_list}\n\n"
+            "If you can answer directly without a tool, respond in plain text."
+        )
+        
 
     def _estimate_query_cost(self, input_tokens: int, output_tokens: int) -> float:
         """Calculate cost based on tokens.
@@ -292,10 +425,10 @@ class Agent:
         """
         # TODO: implement
         return {
-            "total_queries": 0,
-            "total_tokens": 0,
-            "total_cost": 0.0,
-            "avg_cost_per_query": 0.0,
+            "total_queries": self.queries_run,
+            "total_tokens": self.token_count,
+            "total_cost": self.total_cost,
+            "avg_cost_per_query": (self.total_cost / self.queries_run) if self.queries_run > 0 else 0.0,
         }
 
 
