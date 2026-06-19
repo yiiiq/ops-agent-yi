@@ -19,6 +19,7 @@ agent = Agent(
 
 class QueryRequest(BaseModel):
     question: str
+    user_id: str
     user_role: Optional[str] = "engineer"
 
 
@@ -27,7 +28,11 @@ class QueryRequest(BaseModel):
 def query_agent(request: QueryRequest):
     """Answer a TechCorp question using the AI agent."""
     try:
-        result = agent.query(request.question, request.user_role)
+        result = agent.query(
+            request.question,
+            user_id=request.user_id,
+            user_role=request.user_role,
+        )
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

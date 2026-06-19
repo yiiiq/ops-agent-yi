@@ -15,10 +15,17 @@ from typing import Dict, Any
 import google.genai as genai
 import logging
 import os
+from dotenv import load_dotenv
+try:
+    from .access_control import AccessController, RateLimiter, CostEnforcer
+except ImportError:
+    from access_control import AccessController, RateLimiter, CostEnforcer
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+load_dotenv()
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
 
 
@@ -45,14 +52,20 @@ class Tool:
 class EmployeeLookupTool(Tool):
     """Look up employee information from SQLite database."""
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, access_controller: AccessController = None):
         super().__init__(
             "employee_lookup",
             "Find employee information by name or ID"
         )
         self.db_path = db_path
+        self.access_controller = access_controller
 
-    def execute(self, employee_name: str = None, employee_id: str = None) -> str:
+    def execute(
+        self,
+        employee_name: str = None,
+        employee_id: str = None,
+        user_role: str = "engineer",
+    ) -> str:
         """Look up employee by name or ID.
 
         TODO: Query the employees table:
@@ -90,11 +103,42 @@ class EmployeeLookupTool(Tool):
             # Convert to list of dicts
             columns = [desc[0] for desc in cursor.description]
             results = [dict(zip(columns, row)) for row in rows]
+            results = [
+                self._redact_employee_fields(result, user_role)
+                for result in results
+            ]
             return json.dumps(results, indent=2)
         
         except Exception as e:
             logger.error(f"Employee lookup error: {e}")
             return f"Error: {str(e)}"
+
+    def _redact_employee_fields(
+        self,
+        employee: Dict[str, Any],
+        user_role: str,
+    ) -> Dict[str, Any]:
+        if self.access_controller is None:
+            return employee
+
+        redacted = dict(employee)
+        compensation_fields = {"bonus_eligible", "stock_options"}
+        for field_name in redacted:
+            policy_field = (
+                "compensation"
+                if field_name in compensation_fields
+                else field_name
+            )
+            allowed = self.access_controller.can_view_field(user_role, policy_field)
+            self.access_controller.log_access(
+                user_role,
+                resource=f"employee:{employee.get('id', 'unknown')}",
+                allowed=allowed,
+                field=field_name,
+            )
+            if not allowed:
+                redacted[field_name] = "[REDACTED]"
+        return redacted
 
 
 
@@ -103,11 +147,12 @@ class EmployeeLookupTool(Tool):
 class PolicySearchTool(Tool):
     """Search policy documents by keyword."""
 
-    def __init__(self):
+    def __init__(self, access_controller: AccessController = None):
         super().__init__(
             "policy_search",
             "Search policy documents by keyword or topic"
         )
+        self.access_controller = access_controller
         self.documents = []
         data_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "documents.json")
         try:
@@ -118,7 +163,7 @@ class PolicySearchTool(Tool):
             logger.error(f"Failed to load policy documents: {e}")
         
 
-    def execute(self, query: str, limit: int = 5) -> str:
+    def execute(self, query: str, limit: int = 5, user_role: str = "engineer") -> str:
         """Search policies by keyword.
 
         TODO: Implement policy search:
@@ -139,10 +184,10 @@ class PolicySearchTool(Tool):
             matches = []
             for doc in self.documents:
                 searchable = (doc.get("title", "") + " " + doc.get("content", "")).lower()
-                if query_lower in searchable:
+                if query_lower in searchable and self._can_view_document(user_role, doc):
                     matches.append(doc)
             if not matches:
-                return "No matching policy documents found."
+                return "No matching policy documents found that this user is allowed to view."
             results = []
             for doc in matches[:limit]:
                 snippet = doc.get("content", "")[:500].strip()
@@ -151,6 +196,18 @@ class PolicySearchTool(Tool):
         except Exception as e:
             logger.error(f"Policy search error: {e}")
             return f"Error: {str(e)}"
+
+    def _can_view_document(self, user_role: str, doc: Dict[str, Any]) -> bool:
+        if self.access_controller is None:
+            return True
+
+        allowed = self.access_controller.can_view_document(user_role, doc)
+        self.access_controller.log_access(
+            user_role,
+            resource=doc.get("id", doc.get("title", "unknown")),
+            allowed=allowed,
+        )
+        return allowed
 
 
 # TASK 4: Implement ExpenseQueryTool
@@ -250,10 +307,12 @@ class Agent:
         # TODO: Initialize Google GenAI client
         self.client = genai.Client(api_key=self.api_key)
 
+        self.access_controller = AccessController("data/access_control.json")
+
         # TODO: Initialize tools dictionary
         self.tools = {
-            "employee_lookup": EmployeeLookupTool(db_path),
-            "policy_search": PolicySearchTool(),
+            "employee_lookup": EmployeeLookupTool(db_path, self.access_controller),
+            "policy_search": PolicySearchTool(self.access_controller),
             "expense_query": ExpenseQueryTool(db_path),
         }
 
@@ -261,8 +320,10 @@ class Agent:
         self.token_count = 0
         self.total_cost = 0.0
         self.queries_run = 0
+        self.rate_limiter = RateLimiter(max_queries_per_minute=30)
+        self.cost_enforcer = CostEnforcer()
 
-    def query(self, user_query: str, user_role: str = "engineer") -> Dict[str, Any]:
+    def query(self, user_query: str, user_id: str, user_role: str = "engineer") -> Dict[str, Any]:
         """Answer a question using LLM + tools.
 
         TODO: Implement the reasoning loop:
@@ -293,6 +354,7 @@ class Agent:
 
         Args:
             user_query: The question to answer
+            user_id: Unique user identifier for rate limiting and budget tracking
             user_role: User's role (for access control in future weeks)
 
         Returns:
@@ -300,9 +362,29 @@ class Agent:
             - "answer": str - the response
             - "tokens_used": int - total tokens
             - "cost": float - cost in dollars
+            - "user_id": str - unique user identifier
             - "role": str - user role
         """
         logger.info(f"Processing query: {user_query}")
+        user_id = (user_id or "").strip()
+        if not user_id:
+            return {"error": "user_id is required"}
+
+        user_role = (user_role or "engineer").strip().lower()
+
+        if user_id not in self.cost_enforcer.user_spending:
+            self.cost_enforcer.user_spending[user_id] = {
+                "role": user_role,
+                "total": 0.0,
+            }
+
+        # Check access
+        if not self.rate_limiter.is_allowed(user_id):
+            return {"error": "Rate limit exceeded"}
+
+        estimated_cost = 0.01  # Estimate
+        if not self.cost_enforcer.can_afford_query(user_id, estimated_cost):
+            return {"error": "Budget exceeded"}
 
         # Step 1: Build system prompt
         system_prompt = self._build_system_prompt(user_role)
@@ -332,6 +414,8 @@ class Agent:
 
         # Step 4: Execute the tool if one was identified
         if tool_name and tool_name in self.tools:
+            if tool_name in {"employee_lookup", "policy_search"}:
+                tool_params["user_role"] = user_role
             logger.info(f"Calling tool '{tool_name}' with params: {tool_params}")
             tool_result = self.tools[tool_name].execute(**tool_params)
             logger.info(f"Tool result: {tool_result}")
@@ -367,11 +451,16 @@ class Agent:
         self.token_count += input_tokens + output_tokens
         self.total_cost += cost
         self.queries_run += 1
-
+        self.cost_enforcer.add_cost(user_id, user_role, cost)
+        
+        # Redact response
+        answer = self.access_controller.redact_response(user_role, answer)
+        
         return {
             "answer": answer,
             "tokens_used": input_tokens + output_tokens,
             "cost": cost,
+            "user_id": user_id,
             "role": user_role,
         }
 
@@ -446,8 +535,19 @@ if __name__ == "__main__":
         print("Agent initialized successfully")
 
         # Test a query
-        print("\nTesting query: 'What is the travel policy?'")
-        result = agent.query("What is the travel policy?")
+        user_role = input(
+            "\nWhat type of user is this demo? "
+            "(engineer/manager/hr/finance/executive) [engineer]: "
+        ).strip().lower() or "engineer"
+        user_id = f"demo-{user_role}"
+
+       # Ask user question and get answer
+        question = input("\nAsk a question about TechCorp policies or employees: ").strip()
+        result = agent.query(
+            question,
+            user_id=user_id,
+            user_role=user_role,
+        )
         print(f"Answer: {result['answer']}")
         print(f"Tokens: {result['tokens_used']}")
         print(f"Cost: ${result['cost']:.6f}")

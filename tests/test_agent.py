@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 # Make sure project root is on the path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app_starter import (
+from week5.app_starter import (
     Tool,
     EmployeeLookupTool,
     PolicySearchTool,
