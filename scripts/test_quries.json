@@ -1,0 +1,8 @@
+{
+  "test_queries": [
+    {"question": "What is the travel policy?", "role": "engineer", "category": "policy"},
+    {"question": "Who can approve expenses over $5000?", "role": "manager", "category": "approval"},
+    {"question": "What is the NYC per diem rate?", "role": "finance", "category": "lookup"},
+    {"question": "What is the compensation policy?", "role": "hr", "category": "hr"}
+  ]
+}
